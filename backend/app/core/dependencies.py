@@ -7,11 +7,30 @@ from app.database.session import get_db
 from app.models.user import User
 
 
+def _token_from_request(request: Request) -> str | None:
+    """Resolve the JWT from cookie, ?token= query param, or Bearer header.
+
+    ecomm360 fork: query/header lookups added so a partner host embedding
+    Velxio as an iframe can pass the token without relying on cross-site
+    cookies (which require SameSite=None + Secure and HTTPS on both sides).
+    """
+    cookie = request.cookies.get("access_token")
+    if cookie:
+        return cookie
+    query = request.query_params.get("token")
+    if query:
+        return query
+    auth = request.headers.get("authorization") or ""
+    if auth.lower().startswith("bearer "):
+        return auth.split(" ", 1)[1].strip() or None
+    return None
+
+
 async def get_current_user(
     request: Request,
     db: AsyncSession = Depends(get_db),
 ) -> User | None:
-    token = request.cookies.get("access_token")
+    token = _token_from_request(request)
     if not token:
         return None
     payload = decode_access_token(token)

@@ -102,15 +102,23 @@ app = FastAPI(
     openapi_url="/api/openapi.json",
 )
 
-# CORS for local development
+# CORS
+# ecomm360 fork: extra origins read from EXTRA_CORS_ORIGINS (comma-separated)
+# so partner frontends embedding Velxio can talk to /api with credentials.
+_cors_origins = [
+    "http://localhost:5173",
+    "http://localhost:5174",
+    "http://localhost:5175",
+    settings.FRONTEND_URL,
+]
+if settings.EXTRA_CORS_ORIGINS:
+    _cors_origins.extend(
+        o.strip() for o in settings.EXTRA_CORS_ORIGINS.split(",") if o.strip()
+    )
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=[
-        "http://localhost:5173",
-        "http://localhost:5174",
-        "http://localhost:5175",
-        settings.FRONTEND_URL,
-    ],
+    allow_origins=_cors_origins,
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
