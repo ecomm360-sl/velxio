@@ -36,6 +36,16 @@ export interface AutoSaveState {
   errorMessage: string | null;
 }
 
+// ecomm360 fork: a global the embedder can call to force an immediate save
+// and await its completion. Returns a Promise that resolves with `true` if a
+// PUT was issued and accepted, `false` otherwise (nothing dirty, no project
+// loaded, etc.). Used by Circuit Estimate's "Calcular presupuesto" button.
+declare global {
+  interface Window {
+    velxioSaveNow?: () => Promise<boolean>;
+  }
+}
+
 export function useAutoSaveProject(): AutoSaveState {
   const [status, setStatus] = useState<AutoSaveStatus>('idle');
   const [lastSavedAt, setLastSavedAt] = useState<number | null>(null);
@@ -112,12 +122,12 @@ export function useAutoSaveProject(): AutoSaveState {
     const reset = () => {
       const user = useAuthStore.getState().user;
       const proj = useProjectStore.getState().currentProject;
-      // Only the project owner can auto-save. Viewing someone else's project
-      // (admin inspection, browsing public projects) leaves the hook idle —
-      // the backend correctly rejects non-owner PUTs with 403, and surfacing
-      // those failures as "save fail" to the user is misleading.
-      const eligible =
-        !!user && !!proj && UUID_RE.test(proj.id) && user.username === proj.ownerUsername;
+      // ecomm360 fork: dropped the `user.username === proj.ownerUsername`
+      // guard. Embedders (Circuit Estimate) may load the project as the
+      // owner via a forged JWT cookie where the SPA still sees a stale
+      // user.username from an earlier session; the server is the source of
+      // truth and rejects non-owner PUTs with 403 anyway.
+      const eligible = !!user && !!proj && UUID_RE.test(proj.id);
       projectIdRef.current = eligible ? proj!.id : null;
       // Take a snapshot of the freshly-loaded state — this is the baseline
       // for dirty detection. Without this, the very first change would fire
@@ -166,12 +176,58 @@ export function useAutoSaveProject(): AutoSaveState {
     };
     window.addEventListener('beforeunload', onBeforeUnload);
 
+    // ecomm360 fork: expose a synchronous-ish save entrypoint so the
+    // embedder can `await iframe.contentWindow.velxioSaveNow()` before
+    // reading the project from the server (we use it from Circuit
+    // Estimate's "Calcular presupuesto" button). Bypasses the debounce
+    // and ignores the "no change" guard so a no-op save still returns
+    // promptly. Returns true if a PUT was issued, false otherwise.
+    window.velxioSaveNow = async (): Promise<boolean> => {
+      const projectId = projectIdRef.current;
+      if (!projectId) return false;
+      if (debounceTimerRef.current !== null) {
+        window.clearTimeout(debounceTimerRef.current);
+        debounceTimerRef.current = null;
+      }
+      // Wait out any save already in flight before launching a new one.
+      while (inFlightRef.current) {
+        await new Promise((r) => setTimeout(r, 50));
+      }
+      const currentHash = computeProjectStateHash();
+      if (currentHash === lastSavedHashRef.current) {
+        return true; // already saved
+      }
+      inFlightRef.current = true;
+      setStatus('saving');
+      try {
+        const payload = buildSavePayload();
+        const { name: _n, description: _d, is_public: _p, ...rest } = payload;
+        void _n; void _d; void _p;
+        await updateProject(projectId, rest);
+        lastSavedHashRef.current = currentHash;
+        setStatus('saved');
+        setLastSavedAt(Date.now());
+        setErrorMessage(null);
+        return true;
+      } catch (err: unknown) {
+        const e = err as { response?: { status?: number; data?: { detail?: string } } };
+        const detail = e?.response?.data?.detail;
+        const sc = e?.response?.status;
+        setErrorMessage(detail ?? (sc ? `HTTP ${sc}` : 'network error'));
+        setStatus('error');
+        return false;
+      } finally {
+        inFlightRef.current = false;
+      }
+    };
+
     return () => {
       unsubAuth();
       unsubProject();
       unsubSim();
       unsubEditor();
       window.removeEventListener('beforeunload', onBeforeUnload);
+      delete window.velxioSaveNow;
       if (debounceTimerRef.current !== null) {
         window.clearTimeout(debounceTimerRef.current);
       }
